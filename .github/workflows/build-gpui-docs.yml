@@ -1,0 +1,120 @@
+name: Build GPUI Docs
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: gpui-docs-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout zed-industries/zed
+        uses: actions/checkout@v4
+        with:
+          repository: zed-industries/zed
+          path: zed
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zed
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            jq \
+            libfontconfig-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxkbcommon-x11-dev
+
+      - name: Discover gpui packages
+        id: packages
+        working-directory: zed
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t DISCOVERED < <(
+            cargo metadata --no-deps --format-version=1 \
+              | jq -r '.packages[].name' \
+              | awk '/^gpui(_|$)/' \
+              | sort -u
+          )
+
+          PACKAGES=()
+          for pkg in "${DISCOVERED[@]}"; do
+            case "${pkg}" in
+              gpui_macos|gpui_windows|gpui_web)
+                echo "Skipping non-Linux platform crate: ${pkg}"
+                ;;
+              *)
+                PACKAGES+=("${pkg}")
+                ;;
+            esac
+          done
+
+          if [ ${#PACKAGES[@]} -eq 0 ]; then
+            echo "No gpui packages found."
+            exit 1
+          fi
+
+          printf 'packages=%s\n' "${PACKAGES[*]}" >> "$GITHUB_OUTPUT"
+          printf 'Found packages: %s\n' "${PACKAGES[*]}"
+
+      - name: Build docs
+        working-directory: zed
+        shell: bash
+        env:
+          DOCS_RS: "1"
+          RUSTDOCFLAGS: --cfg docsrs
+        run: |
+          set -euo pipefail
+          for pkg in ${{ steps.packages.outputs.packages }}; do
+            echo "Building docs for ${pkg}"
+            cargo doc --locked --no-deps -p "${pkg}"
+          done
+
+      - name: Prepare Pages artifact
+        run: |
+          set -euo pipefail
+          rm -rf public
+          mkdir -p public
+          cp -R zed/target/doc/. public/
+          touch public/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
